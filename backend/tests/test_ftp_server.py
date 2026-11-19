@@ -349,7 +349,7 @@ def test_source_token_authorizer_replaces_home_for_reused_username(monkeypatch, 
     homes = iter([str(old_home), str(new_home)])
     monkeypatch.setattr(
         "app.services.ftp_server._prepare_session_home",
-        lambda username, repositories, session_key: next(homes),
+        lambda username, source_name, repositories: next(homes),
     )
 
     authorizer.validate_authentication("agiera", "token-1", handler=None)
@@ -800,12 +800,14 @@ def test_get_stream_events_since_returns_incremental_ordered_events():
     assert tail_events[-1]["status"] == "ended"
 
 
-def test_prepare_session_home_uses_unique_session_directory(monkeypatch, tmp_path):
+def test_prepare_session_home_is_stable_per_source(monkeypatch, tmp_path):
     monkeypatch.setattr("app.services.ftp_server.settings.FTP_STAGING_DIR", str(tmp_path))
 
-    first_home = _prepare_session_home("agiera", {"public"}, session_key="session-a")
-    second_home = _prepare_session_home("agiera", {"public"}, session_key="session-b")
+    first_home = _prepare_session_home("agiera", "WII-01", {"public"})
+    resumed_home = _prepare_session_home("agiera", "WII-01", {"public"})
+    second_home = _prepare_session_home("agiera", "WII-02", {"public"})
 
+    assert first_home == resumed_home
     assert first_home != second_home
     assert Path(first_home).exists()
     assert Path(second_home).exists()

@@ -5,7 +5,7 @@ import zlib
 from pathlib import Path
 
 from app.services import ftp_server
-from app.services.ftp_server import FTPSessionContext, ReplayFTPHandler
+from app.services.ftp_server import FTPSessionContext, ReplayFTPHandler, _decode_slpz_upload
 from app.services.slpz import (
     DELTA_FIRST_BYTE,
     DELTA_MAX_PAYLOAD,
@@ -139,6 +139,73 @@ def test_truncated_slpz_keeps_decoded_prefix():
     assert not writer.decoder.complete
 
 
+def test_slpz_upload_decode_reports_incomplete_until_final_block():
+    slp = _synthetic_slp(frames=60)
+    encoded = _encode_slpz(slp, chunk=1000)
+    incomplete, is_complete = _decode_slpz_upload(encoded[:-4])
+
+    assert slp.startswith(incomplete)
+    assert not is_complete
+
+    complete, is_complete = _decode_slpz_upload(encoded)
+    assert complete == slp
+    assert is_complete
+
+
+def test_interrupted_slpz_upload_can_resume_from_retained_staging_file(monkeypatch, tmp_path):
+    encoded = _encode_slpz(_synthetic_slp(frames=8))
+    partial = encoded[:-8]
+    staged_path = tmp_path / "Game_resume.slpz"
+    staged_path.write_bytes(partial)
+
+    handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
+    handler.ftp_session = FTPSessionContext(
+        1, 1, "ftpuser", "wii-test", {"public"}, "public", str(tmp_path)
+    )
+    handler._session_seen_stor_file_keys = {staged_path.name}
+    handler._session_upload_context_by_file_key = {}
+    handler._session_stor_started_monotonic = {}
+    handler._session_replay_transfer_attempted = False
+    handler._session_transfer_attempted = False
+    handler._partial_parse_stop = None
+    handler._partial_parse_resolved = None
+    handler._pending_metadata_by_replay_name = {}
+    handler._pending_metadata_sidecar_bytes_by_replay_name = {}
+    handler._stop_live_partial_parse = lambda: None
+    completed = []
+    handler._finalize_received_replay = lambda **kwargs: completed.append(kwargs)
+
+    monkeypatch.setattr(ftp_server, "_set_source_active_staged_file", lambda *a, **k: None)
+    monkeypatch.setattr(ftp_server, "_record_stream_event", lambda **kwargs: None)
+    monkeypatch.setattr(
+        ftp_server.threading,
+        "Thread",
+        lambda *, target, kwargs, daemon: _ImmediateThread(target, kwargs),
+    )
+
+    handler.on_incomplete_file_received(str(staged_path))
+    assert staged_path.read_bytes() == partial
+
+    # FTP REST + STOR appends to the retained file at the server-reported size.
+    with staged_path.open("ab") as resumed:
+        resumed.write(encoded[len(partial):])
+    handler._session_seen_stor_file_keys = {staged_path.name}
+    handler.on_file_received(str(staged_path))
+
+    assert completed[0]["original_name"] == "Game_resume.slp"
+    assert completed[0]["data"] == _synthetic_slp(frames=8)
+    assert not staged_path.exists()
+
+
+class _ImmediateThread:
+    def __init__(self, target, kwargs):
+        self._target = target
+        self._kwargs = kwargs
+
+    def start(self):
+        self._target(**self._kwargs)
+
+
 def test_corrupt_slpz_marks_failed_without_raising(caplog):
     sink = io.BytesIO()
     sink.name = "Game_bad.slp"
@@ -153,7 +220,7 @@ def test_corrupt_slpz_marks_failed_without_raising(caplog):
     assert "Corrupt slpz stream" in caplog.text
 
 
-def test_stor_slpz_stages_plain_slp_and_wraps_upload(monkeypatch, tmp_path):
+def test_stor_slpz_keeps_compressed_upload_resumable(monkeypatch, tmp_path):
     from pyftpdlib.handlers import FTPHandler
 
     handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
@@ -178,12 +245,12 @@ def test_stor_slpz_stages_plain_slp_and_wraps_upload(monkeypatch, tmp_path):
     handler.ftp_STOR(str(tmp_path / "Game_x.slpz"))
 
     fd, cmd = handler._in_dtp_queue
-    assert isinstance(fd, SlpzDecodingFile)
-    assert Path(fd.name).name == "Game_x.slp"
-    assert started == [tmp_path / "Game_x.slp"]
-    assert handler._session_seen_stor_file_keys == {"Game_x.slp"}
+    assert Path(fd.name).name == "Game_x.slpz"
+    assert started == [tmp_path / "Game_x.slpz"]
+    assert handler._session_seen_stor_file_keys == {"Game_x.slpz"}
 
     slp = _synthetic_slp(frames=8)
-    fd.write(_encode_slpz(slp))
+    encoded = _encode_slpz(slp)
+    fd.write(encoded)
     fd.close()
-    assert (tmp_path / "Game_x.slp").read_bytes() == slp
+    assert (tmp_path / "Game_x.slpz").read_bytes() == encoded
