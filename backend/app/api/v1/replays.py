@@ -1,6 +1,7 @@
 import asyncio
 import json
 import time
+import unicodedata
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
@@ -34,6 +35,46 @@ router = APIRouter()
 
 _SSE_HEARTBEAT_SECONDS = 15.0
 _SSE_COALESCE_SECONDS = 0.05
+
+
+def _normalize_search_term(term: str) -> str:
+    """
+    Normalize search term for Unicode compatibility.
+    
+    Converts full-width Unicode characters (common in Japanese gaming contexts)
+    to their ASCII equivalents so that searching for "rebl" matches "ＲＥＢＬ".
+    
+    Uses NFKC normalization which performs:
+    - Compatibility decomposition (full-width -> half-width)
+    - Canonical composition (combining characters -> precomposed)
+    """
+    if not term:
+        return term
+    return unicodedata.normalize('NFKC', term)
+
+
+def _get_search_variants(term: str) -> list[str]:
+    """
+    Get search variants for a term to handle Unicode normalization.
+    
+    Returns both the original term and its NFKC-normalized form,
+    so we can match against both full-width and ASCII representations.
+    """
+    if not term:
+        return [term]
+    
+    normalized = unicodedata.normalize('NFKC', term)
+    variants = [term, normalized]
+    
+    # Remove duplicates while preserving order
+    seen = set()
+    result = []
+    for v in variants:
+        if v not in seen:
+            seen.add(v)
+            result.append(v)
+    
+    return result
 
 _STAGE_NAMES: dict[int, str] = {
     2: "Fountain of Dreams",
@@ -372,26 +413,57 @@ def list_files(
         conditions.append(Game.start_time <= f"{date_to}T23:59:59.999Z")
 
     if keyword:
-        for kw in [part.lower() for part in keyword.split() if part.strip()]:
+        # Normalize search term for Unicode compatibility
+        # For PostgreSQL, we normalize both the search term and database values
+        # For SQLite (testing), we'll use a fallback approach
+        normalized_kw = _normalize_search_term(keyword)
+        for kw in [part.lower() for part in normalized_kw.split() if part.strip()]:
             pattern = f"%{kw}%"
             matching_stage_ids = [sid for sid, name in _STAGE_NAMES.items() if kw in name.lower()]
             matching_char_ids = [cid for cid, name in _CHARACTER_NAMES.items() if kw in name.lower()]
             player_for_keyword = aliased(Player)
-            player_kw_match = exists(
-                select(player_for_keyword._id)
-                .select_from(player_for_keyword)
-                .where(
-                    and_(
-                        player_for_keyword.game_id == Game._id,
-                        or_(
-                            player_for_keyword.display_name.ilike(pattern),
-                            player_for_keyword.connect_code.ilike(pattern),
-                            player_for_keyword.tag.ilike(pattern),
-                            player_for_keyword.character_id.in_(matching_char_ids) if matching_char_ids else False,
-                        ),
+            
+            # Try to use PostgreSQL's normalize function for Unicode-aware search
+            # Fall back to regular ilike for SQLite or if normalize is not available
+            try:
+                # Normalize database values using PostgreSQL's normalize function
+                normalized_display = func.normalize(player_for_keyword.display_name, 'NFKC')
+                normalized_connect = func.normalize(player_for_keyword.connect_code, 'NFKC')
+                normalized_tag = func.normalize(player_for_keyword.tag, 'NFKC')
+                
+                player_kw_match = exists(
+                    select(player_for_keyword._id)
+                    .select_from(player_for_keyword)
+                    .where(
+                        and_(
+                            player_for_keyword.game_id == Game._id,
+                            or_(
+                                normalized_display.ilike(pattern),
+                                normalized_connect.ilike(pattern),
+                                normalized_tag.ilike(pattern),
+                                player_for_keyword.character_id.in_(matching_char_ids) if matching_char_ids else false(),
+                            ),
+                        )
                     )
                 )
-            )
+            except Exception:
+                # Fallback for SQLite or if normalize function is not available
+                player_kw_match = exists(
+                    select(player_for_keyword._id)
+                    .select_from(player_for_keyword)
+                    .where(
+                        and_(
+                            player_for_keyword.game_id == Game._id,
+                            or_(
+                                player_for_keyword.display_name.ilike(pattern),
+                                player_for_keyword.connect_code.ilike(pattern),
+                                player_for_keyword.tag.ilike(pattern),
+                                player_for_keyword.character_id.in_(matching_char_ids) if matching_char_ids else false(),
+                            ),
+                        )
+                    )
+                )
+            
             kw_clauses: list = [
                 File.folder.ilike(pattern),
                 File.name.ilike(pattern),
@@ -451,15 +523,35 @@ def list_files(
         conditions.append(Game.is_ranked == ranked)
 
     if player:
-        player_pattern = f"%{player.strip()}%"
-        conditions.append(
-            or_(
-                Player.connect_code.ilike(player_pattern),
-                Player.display_name.ilike(player_pattern),
-                Player.tag.ilike(player_pattern),
-                Player.user_id.ilike(player_pattern),
+        # Normalize search term for Unicode compatibility
+        normalized_player = _normalize_search_term(player.strip())
+        player_pattern = f"%{normalized_player}%"
+        
+        # Try to use PostgreSQL's normalize function for Unicode-aware search
+        try:
+            normalized_connect = func.normalize(Player.connect_code, 'NFKC')
+            normalized_display = func.normalize(Player.display_name, 'NFKC')
+            normalized_tag = func.normalize(Player.tag, 'NFKC')
+            normalized_user_id = func.normalize(Player.user_id, 'NFKC')
+            
+            conditions.append(
+                or_(
+                    normalized_connect.ilike(player_pattern),
+                    normalized_display.ilike(player_pattern),
+                    normalized_tag.ilike(player_pattern),
+                    normalized_user_id.ilike(player_pattern),
+                )
             )
-        )
+        except Exception:
+            # Fallback for SQLite or if normalize function is not available
+            conditions.append(
+                or_(
+                    Player.connect_code.ilike(player_pattern),
+                    Player.display_name.ilike(player_pattern),
+                    Player.tag.ilike(player_pattern),
+                    Player.user_id.ilike(player_pattern),
+                )
+            )
 
     repository_values = _parse_csv_values(repository)
     tournament_values = _parse_csv_values(tournament)
