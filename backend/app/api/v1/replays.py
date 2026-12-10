@@ -8,7 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 
 from fastapi.responses import FileResponse, StreamingResponse
-from sqlalchemy import String, and_, exists, false, func, or_, select, update
+from sqlalchemy import String, and_, exists, false, func, literal_column, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
 from app.api.v1.deps import get_optional_user
@@ -426,10 +426,13 @@ def list_files(
             # Try to use PostgreSQL's normalize function for Unicode-aware search
             # Fall back to regular ilike for SQLite or if normalize is not available
             try:
-                # Normalize database values using PostgreSQL's normalize function
-                normalized_display = func.normalize(player_for_keyword.display_name, 'NFKC')
-                normalized_connect = func.normalize(player_for_keyword.connect_code, 'NFKC')
-                normalized_tag = func.normalize(player_for_keyword.tag, 'NFKC')
+                # Normalize database values using PostgreSQL's normalize function.
+                # The form argument is a SQL keyword (unquoted), not a bind parameter:
+                # func.normalize(col, 'NFKC') would render normalize(col, $N) which is
+                # a syntax error server-side, so we inject it as a literal keyword.
+                normalized_display = func.normalize(player_for_keyword.display_name, literal_column("NFKC"))
+                normalized_connect = func.normalize(player_for_keyword.connect_code, literal_column("NFKC"))
+                normalized_tag = func.normalize(player_for_keyword.tag, literal_column("NFKC"))
                 
                 player_kw_match = exists(
                     select(player_for_keyword._id)
@@ -529,10 +532,12 @@ def list_files(
         
         # Try to use PostgreSQL's normalize function for Unicode-aware search
         try:
-            normalized_connect = func.normalize(Player.connect_code, 'NFKC')
-            normalized_display = func.normalize(Player.display_name, 'NFKC')
-            normalized_tag = func.normalize(Player.tag, 'NFKC')
-            normalized_user_id = func.normalize(Player.user_id, 'NFKC')
+            # The form argument is a SQL keyword (unquoted); see the keyword-search
+            # block above for why literal_column is required here.
+            normalized_connect = func.normalize(Player.connect_code, literal_column("NFKC"))
+            normalized_display = func.normalize(Player.display_name, literal_column("NFKC"))
+            normalized_tag = func.normalize(Player.tag, literal_column("NFKC"))
+            normalized_user_id = func.normalize(Player.user_id, literal_column("NFKC"))
             
             conditions.append(
                 or_(
