@@ -63,6 +63,19 @@ class ApiTokenCreateResponse(BaseModel):
     token_info: ApiTokenPublic
 
 
+class ConsoleDatBuildRequest(BaseModel):
+    token: str = Field(min_length=1, max_length=32)
+    nickname: str | None = Field(default=None, max_length=31)
+    ftp_enabled: bool = True
+    ftp_server: str | None = Field(default=None, max_length=63)
+    ftp_port: int = Field(default=2121, ge=1, le=65535)
+    ftp_directory: str | None = Field(default=None, max_length=63)
+
+
+class ConsoleDatBuildResponse(BaseModel):
+    console_dat_base64: str
+
+
 class UserRoleUpdateRequest(BaseModel):
     role: RoleValue
 

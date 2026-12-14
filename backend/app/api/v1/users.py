@@ -1,3 +1,6 @@
+import base64
+import hashlib
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,11 +23,14 @@ from app.schemas.user_management import (
     ApiTokenCreateRequest,
     ApiTokenCreateResponse,
     ApiTokenPublic,
+    ConsoleDatBuildRequest,
+    ConsoleDatBuildResponse,
     RepositoryCreateRequest,
     RepositoryPublic,
     UserRoleUpdateRequest,
     UserRepositoriesUpdateRequest,
 )
+from app.services.console_dat import build_console_dat
 from app.services.user_service import (
     create_api_token_for_user,
     get_or_create_public_repository,
@@ -93,7 +99,44 @@ def create_my_api_token(
         payload.source_name,
         payload.repository_ids,
     )
-    return ApiTokenCreateResponse(token=raw_token, token_info=ApiTokenPublic.model_validate(token_row))
+    return ApiTokenCreateResponse(
+        token=raw_token,
+        token_info=ApiTokenPublic.model_validate(token_row),
+    )
+
+
+@router.post("/me/console-dat")
+def build_my_console_dat(
+    payload: ConsoleDatBuildRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ConsoleDatBuildResponse:
+    token_hash = hashlib.sha256(payload.token.encode("utf-8")).hexdigest()
+    token_row = db.scalar(
+        select(ApiToken).where(
+            ApiToken.user_id == current_user.id,
+            ApiToken.token_hash == token_hash,
+        )
+    )
+    if token_row is None or token_row.revoked_at is not None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Unknown source token")
+    try:
+        patched = build_console_dat(
+            payload.token,
+            nickname=payload.nickname,
+            ftp_enabled=payload.ftp_enabled,
+            ftp_server=payload.ftp_server,
+            ftp_port=payload.ftp_port,
+            ftp_username=current_user.username,
+            ftp_directory=payload.ftp_directory,
+        )
+    except FileNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    return ConsoleDatBuildResponse(console_dat_base64=base64.b64encode(patched).decode("ascii"))
 
 
 @router.delete("/me/api-tokens/{token_id}")
