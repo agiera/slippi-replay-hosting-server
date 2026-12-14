@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
 
+from app import main as app_main
 from app.db.base import Base
 from app.db.session import get_db
 from app.main import app
@@ -51,6 +52,12 @@ def client(monkeypatch, testing_session_local, stream_state_db) -> Generator[Tes
             db.close()
 
     app.dependency_overrides[get_db] = override_get_db
+    # main.py captures SessionLocal at import time; the lifespan's superuser
+    # bootstrap must run against the per-test SQLite DB, not real Postgres.
+    monkeypatch.setattr(app_main, "SessionLocal", testing_session_local)
+    # The lifespan bootstrap creates a "public" repository; tests seed their
+    # own fixtures, so skip the bootstrap instead of colliding with it.
+    monkeypatch.setattr(app_main, "ensure_superuser_exists", lambda db: None)
     # Never open a LISTEN connection to the real Postgres from tests.
     monkeypatch.setattr(stream_change_notifier, "start", lambda: None)
 
