@@ -12,6 +12,10 @@ export function createMyApiToken(payload) {
   return request("/users/me/api-tokens", { method: "POST", body: payload });
 }
 
+export function buildMyConsoleDat(payload) {
+  return request("/users/me/console-dat", { method: "POST", body: payload });
+}
+
 export function revokeMyApiToken(tokenId) {
   return request(`/users/me/api-tokens/${tokenId}`, { method: "DELETE" });
 }
