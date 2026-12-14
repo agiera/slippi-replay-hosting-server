@@ -412,6 +412,8 @@ def list_files(
     if date_to:
         conditions.append(Game.start_time <= f"{date_to}T23:59:59.999Z")
 
+    supports_normalize = db.get_bind().dialect.name == "postgresql"
+
     if keyword:
         # Normalize search term for Unicode compatibility
         # For PostgreSQL, we normalize both the search term and database values
@@ -423,9 +425,10 @@ def list_files(
             matching_char_ids = [cid for cid, name in _CHARACTER_NAMES.items() if kw in name.lower()]
             player_for_keyword = aliased(Player)
             
-            # Try to use PostgreSQL's normalize function for Unicode-aware search
-            # Fall back to regular ilike for SQLite or if normalize is not available
-            try:
+            # PostgreSQL has normalize() for Unicode-aware search; SQLite does
+            # not, and expression construction never raises, so a try/except
+            # around it cannot work: pick the variant from the dialect up front.
+            if supports_normalize:
                 # Normalize database values using PostgreSQL's normalize function.
                 # The form argument is a SQL keyword (unquoted), not a bind parameter:
                 # func.normalize(col, 'NFKC') would render normalize(col, $N) which is
@@ -449,8 +452,7 @@ def list_files(
                         )
                     )
                 )
-            except Exception:
-                # Fallback for SQLite or if normalize function is not available
+            else:
                 player_kw_match = exists(
                     select(player_for_keyword._id)
                     .select_from(player_for_keyword)
@@ -530,8 +532,7 @@ def list_files(
         normalized_player = _normalize_search_term(player.strip())
         player_pattern = f"%{normalized_player}%"
         
-        # Try to use PostgreSQL's normalize function for Unicode-aware search
-        try:
+        if supports_normalize:
             # The form argument is a SQL keyword (unquoted); see the keyword-search
             # block above for why literal_column is required here.
             normalized_connect = func.normalize(Player.connect_code, literal_column("NFKC"))
@@ -547,8 +548,7 @@ def list_files(
                     normalized_user_id.ilike(player_pattern),
                 )
             )
-        except Exception:
-            # Fallback for SQLite or if normalize function is not available
+        else:
             conditions.append(
                 or_(
                     Player.connect_code.ilike(player_pattern),
