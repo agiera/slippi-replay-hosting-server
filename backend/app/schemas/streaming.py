@@ -46,6 +46,28 @@ class TcpDiagnostics(BaseModel):
     send_ms: U32 | None = None
 
 
+class LagDiagnostics(BaseModel):
+    """Per-match frame timing and compression diagnostics from diagnostic DOLs."""
+
+    model_config = {"extra": "forbid", "strict": True}
+
+    mode: Literal["compressed", "uncompressed", "control", "off"]
+    frames: U32
+    over_20ms: U32
+    over_25ms: U32
+    over_50ms: U32
+    max_dt_us: U32
+    drift_ms: S32
+    max_loop_us: U32
+    loop_over_5ms: U32
+    loop_over_10ms: U32
+    comp_calls: U32
+    max_comp_us: U32
+    comp_total_ms: U32
+    max_send_us: U32
+    csv: U32
+
+
 class FirmwareDiagnostics(BaseModel):
     model_config = {"extra": "forbid", "strict": True}
 
@@ -63,6 +85,7 @@ class FirmwareDiagnostics(BaseModel):
     local_available: Literal[0, 1]
     game_end_seen: Literal[0, 1]
     tcp: TcpDiagnostics | None = None
+    lag: LagDiagnostics | None = None
     controller_ports: list[ControllerProbeDiagnostics] | None = Field(default=None, max_length=4)
 
 

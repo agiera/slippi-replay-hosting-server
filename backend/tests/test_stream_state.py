@@ -158,3 +158,28 @@ def test_connected_rows_are_never_pruned_even_if_idle(stream_state_db):
     # Snapshot rows are copies; mutating them must not leak back into shared state.
     snapshot["sources"][0]["stream_phase"] = "mutated"
     assert stream_state.get_latest_connection("WII-IDLE")["stream_phase"] == "started"
+
+
+def test_stale_session_scoped_updates_do_not_clobber_newer_connection():
+    first = stream_state.set_source_connection_state("WII-STALE", "u", {"public"}, connected=True)
+    second = stream_state.set_source_connection_state("WII-STALE", "u", {"public"}, connected=True)
+    stream_state.set_source_active_staged_file(
+        "WII-STALE", "/app/ftp-staging/s/public/new.slp", upload_session_id=second
+    )
+
+    stream_state.set_source_active_staged_file("WII-STALE", None, upload_session_id=first)
+    closed = stream_state.set_source_connection_state(
+        "WII-STALE", "u", {"public"}, connected=False, upload_session_id=first
+    )
+    ev = stream_state.record_stream_event(
+        "WII-STALE", "u", "public", "old.slp", "incomplete", upload_session_id=first
+    )
+
+    assert closed is None
+    assert ev["upload_session_id"] == first
+    latest = stream_state.get_latest_connection("WII-STALE")
+    assert latest is not None
+    assert latest["upload_session_id"] == second
+    assert latest["connected"] is True
+    assert latest["active_staged_path"] == "/app/ftp-staging/s/public/new.slp"
+    assert latest["stream_phase"] == "started"

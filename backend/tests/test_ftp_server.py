@@ -1,5 +1,7 @@
 import hashlib
 import json
+import socket
+import time
 from pathlib import Path
 
 import pytest
@@ -51,7 +53,10 @@ def _get_source_state(source_name: str) -> dict:
     return state
 
 
-@pytest.mark.parametrize("invalid", [None, "v2", "tcp", "json", "extra", "oversize", "type", "port_extra", "port_hex", "tcp_extra"])
+@pytest.mark.parametrize(
+    "invalid",
+    [None, "v2", "tcp", "lag", "json", "extra", "oversize", "type", "port_extra", "port_hex", "tcp_extra", "lag_extra"],
+)
 def test_diagnostic_upload_is_log_only(monkeypatch, tmp_path, caplog, invalid):
     from app.services import ftp_server
 
@@ -83,6 +88,16 @@ def test_diagnostic_upload_is_log_only(monkeypatch, tmp_path, caplog, invalid):
         }
         if invalid == "tcp_extra":
             payload["tcp"]["secret"] = 1
+    if invalid in {"lag", "lag_extra"}:
+        payload["version"] = 2
+        payload["lag"] = {
+            "mode": "compressed", "frames": 3600, "over_20ms": 2, "over_25ms": 0,
+            "over_50ms": 0, "max_dt_us": 21000, "drift_ms": -4, "max_loop_us": 1200,
+            "loop_over_5ms": 0, "loop_over_10ms": 0, "comp_calls": 600,
+            "max_comp_us": 4500, "comp_total_ms": 950, "max_send_us": 12000, "csv": 1,
+        }
+        if invalid == "lag_extra":
+            payload["lag"]["secret"] = 1
     if invalid == "type":
         payload["stalls"] = "2"
     diagnostic_file = tmp_path / "Game_test.slp.diag.json"
@@ -114,7 +129,7 @@ def test_diagnostic_upload_is_log_only(monkeypatch, tmp_path, caplog, invalid):
 
     assert not diagnostic_file.exists()
     assert not handler._session_replay_transfer_attempted
-    rejected = invalid not in {None, "v2", "tcp"}
+    rejected = invalid not in {None, "v2", "tcp", "lag"}
     assert ("Rejected diagnostic" in caplog.text) == rejected
     if not rejected:
         assert "source='wii-test' replay='Game_test.slp'" in caplog.text
@@ -125,6 +140,9 @@ def test_diagnostic_upload_is_log_only(monkeypatch, tmp_path, caplog, invalid):
     if invalid == "tcp":
         assert '"mss_min":536' in caplog.text
         assert '"mss_after_raise":1240' in caplog.text
+    if invalid == "lag":
+        assert '"mode":"compressed"' in caplog.text
+        assert '"max_comp_us":4500' in caplog.text
 
 
 def test_diagnostic_stor_does_not_start_a_game(monkeypatch, tmp_path):
@@ -811,3 +829,232 @@ def test_prepare_session_home_uses_unique_session_directory(monkeypatch, tmp_pat
     assert Path(second_home).exists()
     assert (Path(first_home) / "public").exists()
     assert (Path(second_home) / "public").exists()
+
+
+def test_stale_session_timeout_does_not_clobber_newer_session(monkeypatch, tmp_path):
+    from pyftpdlib.handlers import FTPHandler
+    from app.services import ftp_server
+
+    _reset_stream_state()
+    source_name = "wii-stale"
+    old_home = tmp_path / "old"
+    new_home = tmp_path / "new"
+    (old_home / "public").mkdir(parents=True)
+    (new_home / "public").mkdir(parents=True)
+    old_file = old_home / "public" / "old.slp"
+    new_file = new_home / "public" / "new.slp"
+    old_file.write_bytes(b"partial")
+
+    monkeypatch.setattr(ftp_server.settings, "FTP_STAGING_DIR", str(tmp_path))
+    monkeypatch.setattr(FTPHandler, "ftp_STOR", lambda *args: None)
+    monkeypatch.setattr(FTPHandler, "on_disconnect", lambda *args: None)
+
+    old_sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+    old_handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
+    old_handler.ftp_session = FTPSessionContext(1, 1, "ftpuser", source_name, {"public"}, "public", str(old_home), old_sid)
+    old_handler._session_transfer_attempted = False
+    old_handler._session_replay_transfer_attempted = False
+    old_handler._session_started_event_emitted = False
+    old_handler._session_seen_stor_file_keys = set()
+    old_handler._session_upload_context_by_file_key = {}
+    old_handler._session_stor_started_monotonic = {}
+    old_handler._partial_parse_stop = None
+    old_handler._partial_parse_resolved = None
+    old_handler.authorizer = type("Auth", (), {"clear_context": lambda *a: None})()
+    monkeypatch.setattr(old_handler, "_start_live_partial_parse", lambda *a, **k: None)
+    old_handler.ftp_STOR(str(old_file))
+
+    new_sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+    new_handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
+    new_handler.ftp_session = FTPSessionContext(1, 1, "ftpuser", source_name, {"public"}, "public", str(new_home), new_sid)
+    new_handler._session_transfer_attempted = False
+    new_handler._session_replay_transfer_attempted = False
+    new_handler._session_started_event_emitted = False
+    new_handler._session_seen_stor_file_keys = set()
+    new_handler._session_upload_context_by_file_key = {}
+    new_handler._session_stor_started_monotonic = {}
+    new_handler._partial_parse_stop = None
+    new_handler._partial_parse_resolved = None
+    monkeypatch.setattr(new_handler, "_start_live_partial_parse", lambda *a, **k: None)
+    new_handler.ftp_STOR(str(new_file))
+
+    # Stale session times out and disconnects after new session already started.
+    old_handler.on_incomplete_file_received(str(old_file))
+    old_handler.on_disconnect()
+
+    latest = _get_source_state(source_name)
+    assert latest["upload_session_id"] == new_sid
+    assert latest["connected"] is True
+    assert latest["active_staged_path"] == str(new_file)
+    assert latest["stream_phase"] == "started"
+
+    events = get_stream_events_since(0, {source_name})
+    by_status = {ev["status"]: ev for ev in events}
+    assert by_status["incomplete"]["upload_session_id"] == old_sid
+    assert by_status["abandoned"]["upload_session_id"] == old_sid
+
+
+def _make_watchdog_handler(**overrides):
+    from app.services.ftp_server import StallWatchdogDTPHandler
+
+    handler = StallWatchdogDTPHandler.__new__(StallWatchdogDTPHandler)
+    handler.tot_bytes_sent = 0
+    handler.tot_bytes_received = 0
+    handler._lastdata = 0
+    handler._last_progress = time.monotonic()
+    handler.timeout = 15.0
+    handler.stall_limit_seconds = 75.0
+    handler._resp = ()
+    handler.closed = []
+
+    class FakeCmdChannel:
+        def __init__(self):
+            self.close_when_done_calls = 0
+
+        def close_when_done(self):
+            self.close_when_done_calls += 1
+
+    handler.cmd_channel = FakeCmdChannel()
+    handler.close = lambda: handler.closed.append(True)
+    for key, value in overrides.items():
+        setattr(handler, key, value)
+    return handler
+
+
+def test_stall_watchdog_leaves_recent_progress_alone():
+    handler = _make_watchdog_handler(_last_progress=time.monotonic() - 30)
+    handler.handle_timeout()
+    assert handler.closed == []
+    assert handler.cmd_channel.close_when_done_calls == 0
+
+
+def test_stall_watchdog_kicks_after_silence_limit():
+    handler = _make_watchdog_handler(_last_progress=time.monotonic() - 80)
+    handler.handle_timeout()
+    assert handler.closed == [True]
+    assert handler.cmd_channel.close_when_done_calls == 1
+    assert handler._resp[0].startswith("421")
+
+
+def test_stall_watchdog_counts_late_arriving_bytes_as_progress():
+    handler = _make_watchdog_handler(
+        _last_progress=time.monotonic() - 200,
+        tot_bytes_received=1234,
+    )
+    handler.handle_timeout()
+    assert handler.closed == []
+    assert handler._lastdata == 1234
+    # The silence timer restarts, so a later kick needs a full new stall window.
+    assert time.monotonic() - handler._last_progress < 1
+
+
+def test_replay_handler_uses_stall_watchdog_dtp_handler():
+    from app.services.ftp_server import StallWatchdogDTPHandler
+
+    assert ReplayFTPHandler.dtp_handler is StallWatchdogDTPHandler
+
+
+def test_stall_watchdog_init_schedules_check_interval(monkeypatch):
+    from app.core.config import settings
+    from app.services.ftp_server import StallWatchdogDTPHandler
+
+    scheduled = []
+
+    class FakeIOLoop:
+        READ = 1
+
+        def register(self, fd, instance, events):
+            pass
+
+        def modify(self, fd, events):
+            pass
+
+        def unregister(self, fd):
+            pass
+
+        def call_every(self, seconds, callback, _errback=None):
+            scheduled.append((seconds, callback, _errback))
+            return object()
+
+    class FakeCmdChannel:
+        def __init__(self):
+            self.ioloop = FakeIOLoop()
+            self.log = lambda *a, **kw: None
+            self.log_exception = lambda *a, **kw: None
+
+    def instantiate_with_socket():
+        s1, s2 = socket.socketpair()
+        try:
+            return StallWatchdogDTPHandler(s1, FakeCmdChannel())
+        finally:
+            s1.close()
+            s2.close()
+
+    handler = instantiate_with_socket()
+    assert scheduled[0][0] == settings.FTP_DATA_CHECK_INTERVAL_SECONDS
+    assert handler.timeout == settings.FTP_DATA_CHECK_INTERVAL_SECONDS
+    assert scheduled[0][0] != 300
+
+    monkeypatch.setattr(settings, "FTP_DATA_CHECK_INTERVAL_SECONDS", 9.0)
+    scheduled.clear()
+    handler2 = instantiate_with_socket()
+    assert scheduled[0][0] == 9.0
+    assert handler2.timeout == 9.0
+
+
+def test_player_preview_pinned_to_upload_session_id():
+    _reset_stream_state()
+    source_name = "wii-pinned"
+    replay_sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+    diag_sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+
+    _set_source_player_preview(
+        source_name,
+        [{"port": 1, "display_name": "BonkCushy", "character_id": 12}],
+        stage=8,
+        upload_session_id=replay_sid,
+    )
+
+    replay_row = stream_state.get_connection(replay_sid)
+    diag_row = stream_state.get_connection(diag_sid)
+    assert replay_row is not None
+    assert diag_row is not None
+    assert replay_row["stage_preview"] == 8
+    assert replay_row["player_preview"][0]["display_name"] == "BonkCushy"
+    assert diag_row["stage_preview"] is None
+    assert diag_row["player_preview"] == []
+
+
+def test_auxiliary_only_session_dropped_on_disconnect(monkeypatch, tmp_path):
+    from pyftpdlib.handlers import FTPHandler
+
+    _reset_stream_state()
+    source_name = "wii-diag-only"
+    diag_home = tmp_path / "diag"
+    (diag_home / "public").mkdir(parents=True)
+    diag_file = diag_home / "public" / "Game_001.slp.diag.json"
+    diag_file.write_text("{}")
+
+    monkeypatch.setattr(FTPHandler, "on_disconnect", lambda *args: None)
+
+    diag_sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+    handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
+    handler.ftp_session = FTPSessionContext(1, 1, "ftpuser", source_name, {"public"}, "public", str(diag_home), diag_sid)
+    handler._session_transfer_attempted = True
+    handler._session_replay_transfer_attempted = False
+    handler._session_started_event_emitted = False
+    handler._session_seen_stor_file_keys = {"Game_001.slp.diag.json"}
+    handler._session_upload_context_by_file_key = {}
+    handler._session_stor_started_monotonic = {}
+    handler._pending_metadata_by_replay_name = {}
+    handler._pending_metadata_sidecar_bytes_by_replay_name = {}
+    handler._partial_parse_stop = None
+    handler._partial_parse_resolved = None
+    handler.authorizer = type("Auth", (), {"clear_context": lambda *a: None})()
+
+    handler.on_file_received(str(diag_file))
+    handler.on_disconnect()
+
+    assert stream_state.get_connection(diag_sid) is None
+    snapshot = stream_state.get_stream_status_snapshot({source_name})
+    assert snapshot["sources"] == []

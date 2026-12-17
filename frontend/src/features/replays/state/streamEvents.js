@@ -1,15 +1,16 @@
 // Decisions made for each `stream_event` SSE frame, kept pure so they can be tested.
-import { isTerminalStreamStatus } from "./rowLifecycle.js";
+
+const PRESERVED_TERMINAL_STATUSES = new Set(["ended", "completed"]);
 
 function trimmed(value) {
   return String(value || "").trim();
 }
 
-// When a stream ends, its live row is kept on screen (as finalizing) until the
-// replay list refresh brings in the completed file. Returns the row key to keep,
-// or "" if this event doesn't end a stream.
+// When a stream finishes, its live row is kept on screen (as finalizing) until
+// the replay list refresh brings in the completed file. Abandoned/incomplete/
+// failed streams never produce a replay file, so don't keep them as finalizing.
 export function getTerminalRowKey(payload) {
-  if (!isTerminalStreamStatus(payload?.status)) {
+  if (!PRESERVED_TERMINAL_STATUSES.has(String(payload?.status || "").toLowerCase())) {
     return "";
   }
   const streamGameId = trimmed(payload?.stream_game_id);

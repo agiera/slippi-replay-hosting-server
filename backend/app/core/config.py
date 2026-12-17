@@ -49,6 +49,12 @@ class Settings(BaseSettings):
     FTP_MAX_CONNECTIONS: int = 128
     FTP_MAX_CONNECTIONS_PER_IP: int = 8
     FTP_ACK_REPEATER_ENABLED: bool = True
+    # Data-channel stall watchdog: check every FTP_DATA_CHECK_INTERVAL_SECONDS
+    # and kick a transfer once FTP_DATA_STALL_LIMIT_SECONDS pass with zero
+    # bytes. The limit must stay above the Wii client's own 30 s no-progress
+    # give-up so recoverable venue Wi-Fi stalls are not cut short.
+    FTP_DATA_CHECK_INTERVAL_SECONDS: float = 15.0
+    FTP_DATA_STALL_LIMIT_SECONDS: float = 75.0
 
     @property
     def cors_origins_list(self) -> list[str]:

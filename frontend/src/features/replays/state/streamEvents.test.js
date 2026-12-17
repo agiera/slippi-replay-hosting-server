@@ -3,15 +3,18 @@ import assert from "node:assert/strict";
 
 import { getTerminalRowKey, shouldAdvanceMirror } from "./streamEvents.js";
 
-test("getTerminalRowKey keys ended streams by game id, then source", () => {
+test("getTerminalRowKey keys completed/ended streams by game id, then source", () => {
   assert.equal(getTerminalRowKey({ status: "ended", stream_game_id: " g-1 ", source_name: "wii-1" }), "stream:g-1");
-  assert.equal(getTerminalRowKey({ status: "ABANDONED", source_name: "wii-1" }), "source:wii-1");
-  assert.equal(getTerminalRowKey({ status: "failed" }), "");
+  assert.equal(getTerminalRowKey({ status: "COMPLETED", source_name: "wii-1" }), "source:wii-1");
+  assert.equal(getTerminalRowKey({ status: "ended" }), "");
 });
 
-test("getTerminalRowKey ignores non-terminal statuses", () => {
+test("getTerminalRowKey ignores non-terminal and failed/abandoned statuses", () => {
   assert.equal(getTerminalRowKey({ status: "started", stream_game_id: "g-1" }), "");
   assert.equal(getTerminalRowKey({ status: "pending_parse", stream_game_id: "g-1" }), "");
+  assert.equal(getTerminalRowKey({ status: "abandoned", stream_game_id: "g-1", source_name: "wii-1" }), "");
+  assert.equal(getTerminalRowKey({ status: "incomplete", stream_game_id: "g-1", source_name: "wii-1" }), "");
+  assert.equal(getTerminalRowKey({ status: "failed", stream_game_id: "g-1", source_name: "wii-1" }), "");
   assert.equal(getTerminalRowKey(null), "");
 });
 

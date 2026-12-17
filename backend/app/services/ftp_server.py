@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from pyftpdlib.authorizers import AuthenticationFailed, DummyAuthorizer
-from pyftpdlib.handlers import FTPHandler
+from pyftpdlib.handlers import DTPHandler, FTPHandler
 from pyftpdlib.servers import FTPServer
 from sqlalchemy import select
 from sqlalchemy.orm import selectinload
@@ -40,6 +40,7 @@ from app.services.peppi_ingest import (
 from app.services.replay_upload import DuplicateReplayError, persist_replay_upload
 from app.services.slpz import SLPZ_SUFFIX, SlpzDecodingFile
 from app.services.stream_state import (
+    drop_connection as _drop_connection,
     get_connection as _get_connection,
     get_latest_connection as _get_latest_source_connection,
     get_source_live_replay_path,
@@ -173,7 +174,45 @@ class SourceTokenAuthorizer(DummyAuthorizer):
             self._contexts.pop(id(handler), None)
 
 
+class StallWatchdogDTPHandler(DTPHandler):
+    """Reap data transfers whose peer has gone completely silent.
+
+    pyftpdlib's stock ``handle_timeout`` only compares byte counters at fixed
+    ``timeout``-second checkpoints, so a transfer that received data just
+    before a checkpoint earns another full ``timeout`` window even when the
+    peer died right after it: a Wii that vanishes mid-stream (its FIN queued
+    behind retransmissions on a dead link, so the server never sees a close)
+    can keep its stream row "live" for up to twice ``timeout`` — 10 minutes
+    at the stock 300 s. This subclass checks every
+    ``FTP_DATA_CHECK_INTERVAL_SECONDS`` and only kicks once
+    ``FTP_DATA_STALL_LIMIT_SECONDS`` have passed with zero bytes transferred.
+    The limit stays well above the Wii client's own 30 s no-progress give-up,
+    so routine venue Wi-Fi stalls that recover on their own are unaffected;
+    a genuinely dead peer is reaped in roughly ``stall_limit + check_interval``
+    seconds, which is what un-sticks the live UI.
+    """
+
+    def __init__(self, sock, cmd_channel):
+        self.timeout = settings.FTP_DATA_CHECK_INTERVAL_SECONDS
+        self.stall_limit_seconds = settings.FTP_DATA_STALL_LIMIT_SECONDS
+        self._last_progress = time.monotonic()
+        super().__init__(sock, cmd_channel)
+
+    def handle_timeout(self):
+        """Called cyclically; kick only after a full stall-limit of silence."""
+        current = self.get_transmitted_bytes()
+        now = time.monotonic()
+        if current > self._lastdata:
+            self._lastdata = current
+            self._last_progress = now
+        elif now - self._last_progress >= self.stall_limit_seconds:
+            self._resp = ("421 Data connection timed out.", logger.info)
+            self.close()
+            self.cmd_channel.close_when_done()
+
+
 class ReplayFTPHandler(FTPHandler):
+    dtp_handler = StallWatchdogDTPHandler
     ftp_session: FTPSessionContext | None = None
     _session_transfer_attempted: bool = False
     _session_replay_transfer_attempted: bool = False
@@ -263,6 +302,7 @@ class ReplayFTPHandler(FTPHandler):
                     repository=self.ftp_session.repository_name,
                     filename=Path(str(file)).name,
                     status="started",
+                    upload_session_id=self.ftp_session.upload_session_id,
                 )
                 self._session_started_event_emitted = True
         # Wii clients may upload to dynamic folders (e.g. /ngpr-17/...).
@@ -287,7 +327,11 @@ class ReplayFTPHandler(FTPHandler):
         # live row shows the same players + stage the finished row will (the
         # controller sidecar alone lacks CPUs, characters and stage).
         if self.ftp_session is not None and not self._is_auxiliary_filename(file):
-            _set_source_active_staged_file(self.ftp_session.source_name, str(file))
+            _set_source_active_staged_file(
+                self.ftp_session.source_name,
+                str(file),
+                upload_session_id=self.ftp_session.upload_session_id,
+            )
             if stor_file_key:
                 source_state = self._current_source_state()
                 self._session_upload_context_by_file_key[stor_file_key] = (
@@ -321,10 +365,16 @@ class ReplayFTPHandler(FTPHandler):
         self._stop_live_partial_parse()
         self._partial_parse_stop = stop_event
         self._partial_parse_resolved = resolved_event
+        upload_session_id = (
+            self.ftp_session.upload_session_id if self.ftp_session is not None else None
+        )
         worker = threading.Thread(
             target=_live_partial_parse_worker,
             args=(staged_path, source_name, stop_event),
-            kwargs={"resolved_event": resolved_event},
+            kwargs={
+                "resolved_event": resolved_event,
+                "upload_session_id": upload_session_id,
+            },
             daemon=True,
         )
         worker.start()
@@ -401,6 +451,7 @@ class ReplayFTPHandler(FTPHandler):
                     payload.get("players") or [],
                     stage=payload.get("stage"),
                     enrich_only=True,
+                    upload_session_id=self.ftp_session.upload_session_id,
                 )
                 _record_stream_event(
                     source_name=self.ftp_session.source_name,
@@ -408,6 +459,7 @@ class ReplayFTPHandler(FTPHandler):
                     repository=self.ftp_session.repository_name,
                     filename=original_name,
                     status="controller_metadata",
+                    upload_session_id=self.ftp_session.upload_session_id,
                 )
                 logger.info("[FTP] Applied metadata sidecar '%s' for replay '%s'", original_name, replay_name)
                 return
@@ -462,6 +514,7 @@ class ReplayFTPHandler(FTPHandler):
                 repository=self.ftp_session.repository_name,
                 filename=original_name,
                 status="completed",
+                upload_session_id=self.ftp_session.upload_session_id,
             )
 
             # Parse + persist take seconds on the Pi; running them here blocks the
@@ -487,6 +540,7 @@ class ReplayFTPHandler(FTPHandler):
                     repository=repository_name,
                     filename=staged_path.name,
                     status="failed",
+                    upload_session_id=self.ftp_session.upload_session_id,
                 )
             logger.error("[FTP] Failed to ingest uploaded file '%s': %s", staged_path, exc)
         finally:
@@ -495,7 +549,11 @@ class ReplayFTPHandler(FTPHandler):
                 self._session_upload_context_by_file_key.pop(file_key, None)
                 self._session_stor_started_monotonic.pop(file_key, None)
             if self.ftp_session is not None and not self._is_auxiliary_filename(staged_path.name):
-                _set_source_active_staged_file(self.ftp_session.source_name, None)
+                _set_source_active_staged_file(
+                    self.ftp_session.source_name,
+                    None,
+                    upload_session_id=self.ftp_session.upload_session_id,
+                )
             try:
                 staged_path.unlink(missing_ok=True)
             except Exception:
@@ -644,6 +702,7 @@ class ReplayFTPHandler(FTPHandler):
                         self.ftp_session.source_name,
                         refreshed_override.get("players") or [],
                         stage=refreshed_override.get("stage"),
+                        upload_session_id=self.ftp_session.upload_session_id,
                     )
                 db.commit()
                 row_name = row.name
@@ -713,7 +772,11 @@ class ReplayFTPHandler(FTPHandler):
         if not self._is_auxiliary_filename(Path(file).name):
             self._session_replay_transfer_attempted = True
             if self.ftp_session is not None:
-                _set_source_active_staged_file(self.ftp_session.source_name, None)
+                _set_source_active_staged_file(
+                    self.ftp_session.source_name,
+                    None,
+                    upload_session_id=self.ftp_session.upload_session_id,
+                )
         if self.ftp_session is not None:
             _record_stream_event(
                 source_name=self.ftp_session.source_name,
@@ -721,9 +784,34 @@ class ReplayFTPHandler(FTPHandler):
                 repository="unknown",
                 filename=Path(file).name,
                 status="incomplete",
+                upload_session_id=self.ftp_session.upload_session_id,
             )
+        staged_path = Path(file)
         try:
-            Path(file).unlink(missing_ok=True)
+            if staged_path.is_file() and not self._is_auxiliary_filename(staged_path.name):
+                # A peer that dies without a FIN (dead Wi-Fi link) never lets the
+                # ingest path see TruncatedStreamError, so this callback is the
+                # only chance to keep the partial bytes for forensics and possible
+                # footer-synthesis recovery — mirror the quarantine path used for
+                # streams that did reach ingest.
+                try:
+                    staged_size = staged_path.stat().st_size
+                    saved_to = _quarantine_truncated_stream(
+                        source_name=self.ftp_session.source_name if self.ftp_session is not None else "unknown",
+                        original_name=staged_path.name,
+                        data=staged_path.read_bytes(),
+                    )
+                    if saved_to is not None:
+                        logger.info(
+                            "[FTP][INFO] Quarantined incomplete upload '%s' (%d bytes) -> '%s' %s",
+                            staged_path.name, staged_size, saved_to, self._trace_scope(),
+                        )
+                except OSError as exc:
+                    logger.warning(
+                        "[FTP][WARN] Could not quarantine incomplete upload '%s': %s",
+                        staged_path.name, exc,
+                    )
+            staged_path.unlink(missing_ok=True)
         except Exception:
             pass
         finally:
@@ -744,25 +832,37 @@ class ReplayFTPHandler(FTPHandler):
             logger.debug(
                 "[FTP][TRACE] Disconnect %s transfer_attempted=%s", self._trace_scope(), self._session_transfer_attempted,
             )
-            if self._session_replay_transfer_attempted and _session_started_without_completion(self.ftp_session.source_name):
-                _record_stream_event(
-                    source_name=self.ftp_session.source_name,
-                    username=self.ftp_session.username,
-                    repository=self.ftp_session.repository_name,
-                    filename="",
-                    status="abandoned",
-                )
-                logger.error(
-                    "[FTP][ERROR] Stream session for source '%s' disconnected without any completed uploads",
+            if not self._session_replay_transfer_attempted and self.ftp_session.upload_session_id is not None:
+                _drop_connection(self.ftp_session.upload_session_id)
+            else:
+                if self._session_replay_transfer_attempted and _session_started_without_completion(
                     self.ftp_session.source_name,
+                    upload_session_id=self.ftp_session.upload_session_id,
+                ):
+                    _record_stream_event(
+                        source_name=self.ftp_session.source_name,
+                        username=self.ftp_session.username,
+                        repository=self.ftp_session.repository_name,
+                        filename="",
+                        status="abandoned",
+                        upload_session_id=self.ftp_session.upload_session_id,
+                    )
+                    logger.error(
+                        "[FTP][ERROR] Stream session for source '%s' disconnected without any completed uploads",
+                        self.ftp_session.source_name,
+                    )
+                _set_source_connection_state(
+                    self.ftp_session.source_name,
+                    self.ftp_session.username,
+                    self.ftp_session.repositories,
+                    connected=False,
+                    upload_session_id=self.ftp_session.upload_session_id,
                 )
-            _set_source_connection_state(
-                self.ftp_session.source_name,
-                self.ftp_session.username,
-                self.ftp_session.repositories,
-                connected=False,
-            )
-            _set_source_active_staged_file(self.ftp_session.source_name, None)
+                _set_source_active_staged_file(
+                    self.ftp_session.source_name,
+                    None,
+                    upload_session_id=self.ftp_session.upload_session_id,
+                )
             try:
                 shutil.rmtree(self.ftp_session.session_home, ignore_errors=True)
             except Exception:
@@ -1070,6 +1170,7 @@ def _live_partial_parse_worker(
     source_name: str,
     stop_event: threading.Event,
     resolved_event: threading.Event | None = None,
+    upload_session_id: str | None = None,
 ) -> None:
     """Poll a live, still-uploading SLP file and feed its start block into the preview.
 
@@ -1129,7 +1230,12 @@ def _live_partial_parse_worker(
                     "[FTP][TRACE] Live partial parse resolved source='%s' file='%s' attempts=%d bytes=%d stage=%s players=%d elapsed_s=%.2f",
                     source_name, staged_path.name, parse_attempt_count, len(data), parsed.stage, len(parsed.players), elapsed,
                 )
-                _set_source_player_preview(source_name, parsed.players, stage=parsed.stage)
+                _set_source_player_preview(
+                    source_name,
+                    parsed.players,
+                    stage=parsed.stage,
+                    upload_session_id=upload_session_id,
+                )
                 if resolved_event is not None:
                     resolved_event.set()
                 return

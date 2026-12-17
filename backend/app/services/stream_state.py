@@ -179,8 +179,17 @@ def get_source_live_replay_path(source_name: str, *, session_factory: sessionmak
         return None
 
 
-def session_started_without_completion(source_name: str, *, session_factory: sessionmaker | None = None) -> bool:
-    state = get_latest_connection(source_name, session_factory=session_factory)
+def session_started_without_completion(
+    source_name: str,
+    *,
+    upload_session_id: str | None = None,
+    session_factory: sessionmaker | None = None,
+) -> bool:
+    state = (
+        get_connection(upload_session_id, session_factory=session_factory)
+        if upload_session_id is not None
+        else get_latest_connection(source_name, session_factory=session_factory)
+    )
     if state is None:
         return False
     connected_at = state.get("connected_at")
@@ -241,6 +250,7 @@ def set_source_connection_state(
     repositories: set[str],
     connected: bool,
     *,
+    upload_session_id: str | None = None,
     session_factory: sessionmaker | None = None,
 ) -> str | None:
     """Open a new connection row (connected=True) or close the latest one.
@@ -289,25 +299,51 @@ def set_source_connection_state(
             db.commit()
             return upload_session_id
 
-        row = _latest_connected_row(db, source_name, for_update=True)
-        if row is None:
-            return None
+        if upload_session_id is not None:
+            row = db.scalar(
+                select(StreamConnection)
+                .where(StreamConnection.upload_session_id == upload_session_id)
+                .with_for_update()
+            )
+            if row is None or not row.connected:
+                return None
+        else:
+            row = _latest_connected_row(db, source_name, for_update=True)
+            if row is None:
+                return None
         row.connected = False
         row.updated_at = now
         db.commit()
         return row.upload_session_id
 
 
+def drop_connection(upload_session_id: str, *, session_factory: sessionmaker | None = None) -> None:
+    """Remove an unused connection row (e.g. an auxiliary-only .diag.json session)."""
+    with _factory(session_factory)() as db:
+        db.execute(delete(StreamConnection).where(StreamConnection.upload_session_id == upload_session_id))
+        db.commit()
+
+
 def set_source_active_staged_file(
     source_name: str,
     staged_path: str | None,
     *,
+    upload_session_id: str | None = None,
     session_factory: sessionmaker | None = None,
 ) -> None:
     with _factory(session_factory)() as db:
-        row = _latest_connected_row(db, source_name, for_update=True)
-        if row is None:
-            return
+        if upload_session_id is not None:
+            row = db.scalar(
+                select(StreamConnection)
+                .where(StreamConnection.upload_session_id == upload_session_id)
+                .with_for_update()
+            )
+            if row is None or not row.connected:
+                return
+        else:
+            row = _latest_connected_row(db, source_name, for_update=True)
+            if row is None:
+                return
         row.active_staged_path = staged_path
         row.active_upload_started_at = _now() if staged_path else None
         db.commit()
@@ -343,7 +379,7 @@ def record_stream_event(
                     .where(StreamConnection.upload_session_id == upload_session_id)
                     .with_for_update()
                 )
-            if row is None:
+            else:
                 row = _latest_connected_row(db, source_name, for_update=True)
         upload_session_id = row.upload_session_id if row is not None else None
         stream_game_id = row.stream_game_id if row is not None else None
@@ -383,6 +419,7 @@ def set_source_player_preview(
     *,
     stage: int | None = None,
     enrich_only: bool = False,
+    upload_session_id: str | None = None,
     session_factory: sessionmaker | None = None,
 ) -> None:
     """Update the live player preview for a source.
@@ -472,7 +509,14 @@ def set_source_player_preview(
             normalized_stage = None
 
     with _factory(session_factory)() as db:
-        conn = _latest_connected_row(db, source_name, for_update=True)
+        if upload_session_id is not None:
+            conn = db.scalar(
+                select(StreamConnection)
+                .where(StreamConnection.upload_session_id == upload_session_id)
+                .with_for_update()
+            )
+        else:
+            conn = _latest_connected_row(db, source_name, for_update=True)
         if conn is None:
             return
 
