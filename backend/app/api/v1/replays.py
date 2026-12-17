@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from sqlalchemy import String, and_, exists, false, func, literal_column, or_, select, update
 from sqlalchemy.orm import Session, aliased
 
@@ -26,6 +26,7 @@ from app.models.user import User
 from app.schemas.streaming import StreamStatusResponse, TournamentSeriesPublic
 from app.schemas.replay import ReplayFileListResponse, ReplayFilePublic, ReplayPlayerPublic
 from app.services.slippi_profile import fetch_profile_by_connect_code
+from app.services.slpz import SLPZ_SUFFIX, SlpzDecoder, SlpzError
 from app.services.stream_notify import stream_change_notifier
 from app.services.stream_state import get_source_live_replay_path, get_stream_events_since, get_stream_status_snapshot
 from app.services.tournament_slug import resolve_tournament_name
@@ -299,7 +300,7 @@ def download_file(
 
 
 @router.get("/stream/sources/{source_name}/download")
-def download_live_source_file(source_name: str) -> FileResponse:
+def download_live_source_file(source_name: str) -> Response:
     staged_path = get_source_live_replay_path(source_name)
     if staged_path is None:
         raise HTTPException(status_code=404, detail="No active live replay for source")
@@ -311,6 +312,18 @@ def download_live_source_file(source_name: str) -> FileResponse:
         raise HTTPException(status_code=400, detail="Invalid live replay path")
     if not candidate.exists() or not candidate.is_file():
         raise HTTPException(status_code=404, detail="Live replay is unavailable")
+
+    if candidate.suffix.lower() == SLPZ_SUFFIX:
+        try:
+            decoder = SlpzDecoder()
+            decoded = decoder.feed(candidate.read_bytes()) + decoder.flush()
+        except (OSError, SlpzError):
+            raise HTTPException(status_code=404, detail="Live replay is unavailable")
+        return Response(
+            content=decoded,
+            media_type="application/x-slippi-replay",
+            headers={"Content-Disposition": f'attachment; filename="{candidate.name[:-1]}"'},
+        )
 
     media_type = "application/octet-stream"
     if candidate.suffix.lower() in {".slp", ".zlp"}:

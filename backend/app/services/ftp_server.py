@@ -10,10 +10,8 @@ import binascii
 import json
 import logging
 import os
-import shutil
 import threading
 import time
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,7 +36,7 @@ from app.services.peppi_ingest import (
     parse_slippi_start_partial,
 )
 from app.services.replay_upload import DuplicateReplayError, persist_replay_upload
-from app.services.slpz import SLPZ_SUFFIX, SlpzDecodingFile
+from app.services.slpz import SLPZ_SUFFIX, SlpzDecoder, SlpzError
 from app.services.stream_state import (
     drop_connection as _drop_connection,
     get_connection as _get_connection,
@@ -112,6 +110,12 @@ def _patch_streamed_slp_raw_length_for_partial_parse(data: bytes) -> bytes:
     return bytes(patched)
 
 
+def _decode_slpz_upload(data: bytes) -> tuple[bytes, bool]:
+    decoder = SlpzDecoder()
+    decoded = decoder.feed(data) + decoder.flush()
+    return decoded, decoder.complete
+
+
 @dataclass
 class FTPSessionContext:
     user_id: int
@@ -140,8 +144,8 @@ class SourceTokenAuthorizer(DummyAuthorizer):
 
         session_home = _prepare_session_home(
             username=username,
+            source_name=context.source_name,
             repositories=context.repositories,
-            session_key=str(uuid.uuid4()),
         )
         context = FTPSessionContext(
             user_id=context.user_id,
@@ -197,6 +201,14 @@ class StallWatchdogDTPHandler(DTPHandler):
         self.stall_limit_seconds = settings.FTP_DATA_STALL_LIMIT_SECONDS
         self._last_progress = time.monotonic()
         super().__init__(sock, cmd_channel)
+
+    def handle_read(self):
+        super().handle_read()
+        if self.file_obj is not None and not self.file_obj.closed:
+            try:
+                self.file_obj.flush()
+            except OSError:
+                pass
 
     def handle_timeout(self):
         """Called cyclically; kick only after a full stall-limit of silence."""
@@ -285,10 +297,6 @@ class ReplayFTPHandler(FTPHandler):
 
     def ftp_STOR(self, file: str, mode: str = "w") -> None:
         self._session_transfer_attempted = True
-        compressed = str(file).lower().endswith(SLPZ_SUFFIX)
-        if compressed:
-            # Stage under the plain .slp name; the bytes are decoded as they arrive.
-            file = str(file)[:-1]
         stor_file_key = self._session_file_key(file)
         if stor_file_key:
             self._session_seen_stor_file_keys.add(stor_file_key)
@@ -349,15 +357,6 @@ class ReplayFTPHandler(FTPHandler):
                 )
             self._start_live_partial_parse(Path(str(file)), self.ftp_session.source_name)
         super().ftp_STOR(file, mode)
-        if compressed:
-            self._wrap_slpz_upload()
-
-    def _wrap_slpz_upload(self) -> None:
-        if self._in_dtp_queue is not None:
-            fd, cmd = self._in_dtp_queue
-            self._in_dtp_queue = (SlpzDecodingFile(fd), cmd)
-        elif self.data_channel is not None and self.data_channel.file_obj is not None:
-            self.data_channel.file_obj = SlpzDecodingFile(self.data_channel.file_obj)
 
     def _start_live_partial_parse(self, staged_path: Path, source_name: str) -> None:
         stop_event = threading.Event()
@@ -387,6 +386,7 @@ class ReplayFTPHandler(FTPHandler):
     def on_file_received(self, file: str) -> None:
         staged_path = Path(file)
         repository_name = "unknown"
+        retain_staged_file = False
         self._session_transfer_attempted = True
         file_key = self._session_file_key(file)
         # The transfer finished; the full-file parse below supersedes the live
@@ -423,6 +423,30 @@ class ReplayFTPHandler(FTPHandler):
                     )
                 return
             data = staged_path.read_bytes()
+            if original_name.lower().endswith(SLPZ_SUFFIX):
+                try:
+                    data, complete = _decode_slpz_upload(data)
+                except SlpzError as exc:
+                    self._session_replay_transfer_attempted = True
+                    _record_stream_event(
+                        source_name=self.ftp_session.source_name,
+                        username=self.ftp_session.username,
+                        repository=self.ftp_session.repository_name,
+                        filename=original_name,
+                        status="failed",
+                        upload_session_id=self.ftp_session.upload_session_id,
+                    )
+                    logger.error("[FTP][ERROR] Failed to decode compressed replay '%s': %s", original_name, exc)
+                    return
+                if not complete:
+                    retain_staged_file = True
+                    self._session_replay_transfer_attempted = True
+                    logger.info(
+                        "[FTP][TRACE] Retaining resumable .slpz '%s' %s compressed_bytes=%d decoded_bytes=%d",
+                        original_name, self._trace_scope(), staged_path.stat().st_size, len(data),
+                    )
+                    return
+                original_name = original_name[:-1]
 
             if self._is_metadata_sidecar_filename(original_name):
                 replay_name = self._replay_name_from_metadata_sidecar(original_name)
@@ -554,10 +578,11 @@ class ReplayFTPHandler(FTPHandler):
                     None,
                     upload_session_id=self.ftp_session.upload_session_id,
                 )
-            try:
-                staged_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+            if not retain_staged_file:
+                try:
+                    staged_path.unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("Could not remove staged FTP upload '%s': %s", staged_path, exc)
 
     def _finalize_received_replay(
         self,
@@ -788,30 +813,39 @@ class ReplayFTPHandler(FTPHandler):
             )
         staged_path = Path(file)
         try:
-            if staged_path.is_file() and not self._is_auxiliary_filename(staged_path.name):
-                # A peer that dies without a FIN (dead Wi-Fi link) never lets the
-                # ingest path see TruncatedStreamError, so this callback is the
-                # only chance to keep the partial bytes for forensics and possible
-                # footer-synthesis recovery — mirror the quarantine path used for
-                # streams that did reach ingest.
-                try:
-                    staged_size = staged_path.stat().st_size
-                    saved_to = _quarantine_truncated_stream(
-                        source_name=self.ftp_session.source_name if self.ftp_session is not None else "unknown",
-                        original_name=staged_path.name,
-                        data=staged_path.read_bytes(),
-                    )
-                    if saved_to is not None:
-                        logger.info(
-                            "[FTP][INFO] Quarantined incomplete upload '%s' (%d bytes) -> '%s' %s",
-                            staged_path.name, staged_size, saved_to, self._trace_scope(),
+            if staged_path.name.lower().endswith(SLPZ_SUFFIX):
+                logger.info(
+                    "[FTP][TRACE] Retaining incomplete .slpz '%s' (%d bytes) for resume %s",
+                    staged_path.name, staged_bytes, self._trace_scope(),
+                )
+            else:
+                if staged_path.is_file() and not self._is_auxiliary_filename(staged_path.name):
+                    # A peer that dies without a FIN (dead Wi-Fi link) never lets the
+                    # ingest path see TruncatedStreamError, so this callback is the
+                    # only chance to keep the partial bytes for forensics and possible
+                    # footer-synthesis recovery — mirror the quarantine path used for
+                    # streams that did reach ingest.
+                    try:
+                        staged_size = staged_path.stat().st_size
+                        saved_to = _quarantine_truncated_stream(
+                            source_name=self.ftp_session.source_name if self.ftp_session is not None else "unknown",
+                            original_name=staged_path.name,
+                            data=staged_path.read_bytes(),
                         )
+                        if saved_to is not None:
+                            logger.info(
+                                "[FTP][INFO] Quarantined incomplete upload '%s' (%d bytes) -> '%s' %s",
+                                staged_path.name, staged_size, saved_to, self._trace_scope(),
+                            )
+                    except OSError as exc:
+                        logger.warning(
+                            "[FTP][WARN] Could not quarantine incomplete upload '%s': %s",
+                            staged_path.name, exc,
+                        )
+                try:
+                    staged_path.unlink(missing_ok=True)
                 except OSError as exc:
-                    logger.warning(
-                        "[FTP][WARN] Could not quarantine incomplete upload '%s': %s",
-                        staged_path.name, exc,
-                    )
-            staged_path.unlink(missing_ok=True)
+                    logger.warning("Could not remove incomplete FTP upload '%s': %s", file, exc)
         except Exception:
             pass
         finally:
@@ -863,10 +897,6 @@ class ReplayFTPHandler(FTPHandler):
                     None,
                     upload_session_id=self.ftp_session.upload_session_id,
                 )
-            try:
-                shutil.rmtree(self.ftp_session.session_home, ignore_errors=True)
-            except Exception:
-                pass
         self.authorizer.clear_context(self)
         super().on_disconnect()
 
@@ -1215,8 +1245,13 @@ def _live_partial_parse_worker(
         else:
             parse_attempt_count += 1
             try:
+                parse_suffix = staged_path.suffix or ".slp"
+                if parse_suffix.lower() == SLPZ_SUFFIX:
+                    decoder = SlpzDecoder()
+                    data = decoder.feed(data) + decoder.flush()
+                    parse_suffix = ".slp"
                 parse_bytes = _patch_streamed_slp_raw_length_for_partial_parse(data)
-                parsed = parse_slippi_start_partial(parse_bytes, suffix=staged_path.suffix or ".slp")
+                parsed = parse_slippi_start_partial(parse_bytes, suffix=parse_suffix)
             except Exception as exc:  # defensive: never let the worker crash the thread
                 logger.error(
                     "[FTP][ERROR] Live partial parse failed source='%s' file='%s' attempt=%d: %s",
@@ -1407,9 +1442,14 @@ def _authenticate_ftp_credentials(
         )
 
 
-def _prepare_session_home(username: str, repositories: set[str], session_key: str) -> str:
+def _prepare_session_home(
+    username: str,
+    source_name: str,
+    repositories: set[str],
+) -> str:
     base_dir = Path(settings.FTP_STAGING_DIR)
-    session_dir = base_dir / username / session_key
+    identity = hashlib.sha256(f"{username}\0{source_name}".encode("utf-8")).hexdigest()[:24]
+    session_dir = base_dir / "resumable" / identity
     session_dir.mkdir(parents=True, exist_ok=True)
 
     for repository_name in repositories:

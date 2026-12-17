@@ -367,7 +367,7 @@ def test_source_token_authorizer_replaces_home_for_reused_username(monkeypatch, 
     homes = iter([str(old_home), str(new_home)])
     monkeypatch.setattr(
         "app.services.ftp_server._prepare_session_home",
-        lambda username, repositories, session_key: next(homes),
+        lambda username, source_name, repositories: next(homes),
     )
 
     authorizer.validate_authentication("agiera", "token-1", handler=None)
@@ -818,12 +818,14 @@ def test_get_stream_events_since_returns_incremental_ordered_events():
     assert tail_events[-1]["status"] == "ended"
 
 
-def test_prepare_session_home_uses_unique_session_directory(monkeypatch, tmp_path):
+def test_prepare_session_home_is_stable_per_source(monkeypatch, tmp_path):
     monkeypatch.setattr("app.services.ftp_server.settings.FTP_STAGING_DIR", str(tmp_path))
 
-    first_home = _prepare_session_home("agiera", {"public"}, session_key="session-a")
-    second_home = _prepare_session_home("agiera", {"public"}, session_key="session-b")
+    first_home = _prepare_session_home("agiera", "WII-01", {"public"})
+    resumed_home = _prepare_session_home("agiera", "WII-01", {"public"})
+    second_home = _prepare_session_home("agiera", "WII-02", {"public"})
 
+    assert first_home == resumed_home
     assert first_home != second_home
     assert Path(first_home).exists()
     assert Path(second_home).exists()
@@ -1058,3 +1060,41 @@ def test_auxiliary_only_session_dropped_on_disconnect(monkeypatch, tmp_path):
     assert stream_state.get_connection(diag_sid) is None
     snapshot = stream_state.get_stream_status_snapshot({source_name})
     assert snapshot["sources"] == []
+
+
+def test_on_disconnect_preserves_resumable_session_home_and_retained_slpz(monkeypatch, tmp_path):
+    from pyftpdlib.handlers import FTPHandler
+
+    _reset_stream_state()
+    source_name = "wii-resume-disconnect"
+    session_home = tmp_path / "resumable" / "abc"
+    repo_dir = session_home / "public"
+    repo_dir.mkdir(parents=True)
+    partial_slpz = repo_dir / "Game_partial.slpz"
+    partial_slpz.write_bytes(b"partial-compressed-slpz")
+
+    monkeypatch.setattr(FTPHandler, "on_disconnect", lambda *args: None)
+
+    sid = _set_source_connection_state(source_name, "ftpuser", {"public"}, connected=True)
+    handler = ReplayFTPHandler.__new__(ReplayFTPHandler)
+    handler.ftp_session = FTPSessionContext(1, 1, "ftpuser", source_name, {"public"}, "public", str(session_home), sid)
+    handler._session_transfer_attempted = True
+    handler._session_replay_transfer_attempted = True
+    handler._session_started_event_emitted = True
+    handler._session_seen_stor_file_keys = set()
+    handler._session_upload_context_by_file_key = {}
+    handler._session_stor_started_monotonic = {}
+    handler._pending_metadata_by_replay_name = {}
+    handler._pending_metadata_sidecar_bytes_by_replay_name = {}
+    handler._partial_parse_stop = None
+    handler._partial_parse_resolved = None
+    handler.authorizer = type("Auth", (), {"clear_context": lambda *a: None})()
+
+    handler.on_disconnect()
+
+    assert session_home.exists()
+    assert partial_slpz.read_bytes() == b"partial-compressed-slpz"
+    row = stream_state.get_connection(sid)
+    assert row is not None
+    assert row["connected"] is False
+    assert row["stream_phase"] == "abandoned"
